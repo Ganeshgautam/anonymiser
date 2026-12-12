@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools==84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "private-anonymiser"
+version = "0.1.0"
+description = "Local PDF and image review and permanent redaction"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi==0.168.0", "uvicorn==0.56.0", "python-multipart==0.0.34",
+  "pydantic==2.14.4", "PyMuPDF==1.25.1", "Pillow==13.0.0",
+  "pytesseract==0.3.13", "numpy==1.26.4",
+]
+
+[project.optional-dependencies]
+nlp = ["presidio-analyzer==2.2.355", "spacy==3.7.5"]
+paddle = ["paddleocr==3.6.0", "paddlepaddle==3.3.1", "numpy==1.26.4"]
+test = ["pytest==9.2.0", "httpx==0.29.0"]
+
+[tool.setuptools.packages.find]
+where = ["backend"]
+
+[tool.pytest.ini_options]
+testpaths = ["backend/tests"]
+pythonpath = ["backend"]

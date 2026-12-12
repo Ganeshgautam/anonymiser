@@ -1,0 +1,20 @@
+.venv/
+__pycache__/
+.pytest_cache/
+node_modules/
+frontend/dist/
+.env
+*.egg-info/
+
+.venv*/
+*.tsbuildinfo
+
+# Local configuration, credentials and model downloads
+.env.*
+!.env.example
+*.env
+models/
+model-cache/
+.paddlex/
+.cache/
+.DS_Store

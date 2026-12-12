@@ -1,0 +1,14 @@
+# Replace this hostname with your reserved LAN DNS name.
+anonymiser.home.arpa {
+    tls internal
+    request_body {
+        max_size 52MB
+    }
+    header Strict-Transport-Security "max-age=31536000"
+    reverse_proxy 127.0.0.1:8000 {
+        transport http {
+            read_timeout 15m
+            write_timeout 15m
+        }
+    }
+}
