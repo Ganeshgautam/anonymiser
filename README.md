@@ -36,11 +36,14 @@ Open http://127.0.0.1:5173 and sign in as `admin` with the password you chose. T
 ## Workflow
 
 1. Upload one or several files (PDF, PNG, JPEG, multi-frame TIFF or WebP). Supply a PDF password or custom detection words in upload options.
-2. Review every page and finding. Draw rectangles for missed details, faces, signatures or QR codes. Use undo, zoom and page navigation.
-3. Choose a document default, apply a category mode, or override an individual region. Modes: solid black/white, stable labels, obvious synthetic samples, trailing-character masks, blank removal and custom text. Every mode removes selected source pixels/content before adding its replacement. A finding split across words shares a label; boxes can be reviewed individually.
-4. Build the output preview, inspect it, acknowledge review and download the exact previewed bytes. Delete the document when done.
+2. Use **Current jobs** to see queued, processing, ready and failed uploads. Reloading the page restores jobs already accepted by the server in the same signed-in browser session. Open a ready document to continue reviewing.
+3. Review every page and finding. The right-hand Findings panel keeps **Select all** and **Deselect all** visible while scrolling. Draw rectangles for missed details, faces, signatures or QR codes. Use undo, zoom and page navigation.
+4. Choose a document default, apply a category mode, or override an individual region. Modes: solid black/white, stable labels, obvious synthetic samples, trailing-character masks, blank removal and custom text. Every mode removes selected source pixels/content before adding its replacement. A finding split across words shares a label; boxes can be reviewed individually.
+5. Build the output preview, inspect it, acknowledge review and download the exact previewed bytes. Delete the document when done.
 
-Batch uploads run sequentially, with up to four retained documents. Each has its own settings/review and is exported separately. Documents expire after 30 minutes, even while open. Expiry, deletion, logout and server restart discard the retained document data. No history is stored. Active processing requests can finish after expiry/deletion because they already hold a working copy. Use full logout and close browser tabs to clear browser-visible originals.
+Uploads are accepted into a bounded server queue and processed sequentially, with up to four total queued, processing, ready or failed jobs. Files beyond that limit are not uploaded; delete a completed/failed job and choose the remaining files. Only accepted uploads survive a page reload; files still transferring or waiting in the browser must be chosen again. Cancel queued uploads from Current jobs.
+
+Each ready document has its own settings/review and is exported separately. Selection changes, manual regions and export settings are saved in session-bound server memory; wait for “Saving review changes…” to clear before reloading. Originals, display filenames and review choices are never stored in browser local storage or a document database. Completed and failed jobs expire 30 minutes after processing finishes, even while open. Reloading does not extend retention. Deletion, logout, session expiry and server restart discard job data; this is recovery within a live session, not permanent history. A deleted/logged-out active operation may finish its working copy but cannot recreate a deleted job. Use full logout and close browser tabs to clear browser-visible originals.
 
 ## Output and privacy
 
@@ -64,6 +67,6 @@ cd frontend
 npm run build
 ```
 
-Tests exercise content removal for all modes, solid image pixels, metadata/attachments, rotation, encrypted PDFs, multipage images, identifier validators, auth/session isolation, expiry, invalid input and deletion. OCR/model accuracy, actual device behavior and resource isolation must also be checked on the target server before real documents are used.
+Tests exercise content removal for all modes, solid image pixels, metadata/attachments, rotation, encrypted PDFs, multipage images, identifier validators, auth/session isolation, reload recovery, saved review choices, bounded sequential jobs, cancellation, logout during processing, expiry, invalid input and deletion. OCR/model accuracy, actual device behavior and resource isolation must also be checked on the target server before real documents are used.
 
 See [deployment guide](deploy/README.md) and [implementation status](IMPLEMENTATION.md).

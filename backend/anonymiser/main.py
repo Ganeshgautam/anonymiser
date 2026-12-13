@@ -6,6 +6,7 @@ import secrets
 import threading
 import time
 from contextlib import asynccontextmanager
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import fitz
@@ -32,6 +33,7 @@ def create_app():
     sessions={}
     state_lock=threading.RLock()
     work_lock=threading.Lock()
+    worker=ThreadPoolExecutor(max_workers=1,thread_name_prefix='document')
     ttl=int(os.getenv('ANON_RETENTION_SECONDS','1800'))
     password=os.getenv('ANON_PASSWORD_HASH','')
     secure=os.getenv('ANON_SECURE_COOKIE','true').lower()=='true'
@@ -45,7 +47,7 @@ def create_app():
         now=time.monotonic()
         with state_lock:
             for key in list(jobs):
-                if jobs[key]['expires']<=now:
+                if jobs[key]['expires'] is not None and jobs[key]['expires']<=now:
                     del jobs[key]
             for key in list(attempts):
                 if attempts[key][1]<now:
@@ -53,6 +55,9 @@ def create_app():
             for key in list(sessions):
                 if sessions[key]<now:
                     del sessions[key]
+                    for job_key in list(jobs):
+                        if jobs[job_key]['owner']==key:
+                            del jobs[job_key]
 
     @asynccontextmanager
     async def lifespan(app):
@@ -65,8 +70,10 @@ def create_app():
         task=asyncio.create_task(cleanup())
         yield
         task.cancel()
-        jobs.clear()
-        sessions.clear()
+        with state_lock:
+            jobs.clear()
+            sessions.clear()
+        worker.shutdown(wait=True,cancel_futures=True)
         try:
             await task
         except asyncio.CancelledError:
@@ -142,48 +149,147 @@ def create_app():
                 raise HTTPException(404,'Document expired or was deleted')
             return job
 
-    @app.post('/api/documents')
-    def upload(file: UploadFile=File(...),pdf_password: str=Form(''),custom_words: str=Form(''),owner=Depends(authenticated)):
-        if not work_lock.acquire(blocking=False):
-            raise HTTPException(429,'Another job is processing. Please try again shortly.')
-        doc=None
+    def ready_job(key,owner):
+        job=get_job(key,owner)
+        if job['status']!='ready':
+            raise HTTPException(409,'Document is not ready for review')
+        return job
+
+    def summary(key,job):
+        return {'id':key,'name':job['name'],'status':job['status'],
+                'error':job.get('error'),
+                'expires_in':max(0,int(job['expires']-time.monotonic())) if job['expires'] is not None else None}
+
+    def document_result(key,job):
+        return {**summary(key,job),'pages':job['pages'],'selections':job['selections'],
+                'warnings':job['warnings'],'is_pdf':job['is_pdf'],'review':job.get('review')}
+
+    def read_upload(file,pdf_password,custom_words):
         try:
-            purge()
-            with state_lock:
-                if len(jobs)>=4:
-                    raise HTTPException(429,'Delete a document before uploading more (four-document limit).')
             data=file.file.read(50*1024*1024+1)
             if len(data)>50*1024*1024:
                 raise HTTPException(413,'Upload exceeds 50 MB')
             if len(custom_words)>10000 or len(pdf_password)>1024:
                 raise HTTPException(422,'Options are too long')
+            # Display names stay in this session's memory, never in logs or on disk.
+            name=(file.filename or 'Document').replace('\\','/').rsplit('/',1)[-1][:200]
+            return data,name
+        finally:
+            file.file.close()
+
+    def analyze(data,pdf_password,custom_words):
+        doc=None
+        try:
             doc,is_pdf=open_document(data,pdf_password)
             pages,items=analyze_document(doc,custom_words.splitlines(),nlp,ocr,patterns)
-            key=secrets.token_hex(16)
-            # Store only a normalized PDF; never save user filenames or passwords.
             normalized=doc.tobytes(garbage=4,deflate=True,encryption=fitz.PDF_ENCRYPT_NONE)
-            with state_lock:
-                jobs[key]={'data':normalized,'owner':owner,'expires':time.monotonic()+ttl,'pages':pages,'selections':items}
             warnings=['Review every page: automatic detection can miss sensitive information.']
             if not nlp:
                 warnings.append('Name and location NLP is disabled; use custom words and manual selection.')
-            return {'id':key,'pages':pages,'selections':items,'expires_in':ttl,'warnings':warnings,'is_pdf':is_pdf}
-        except HTTPException:
-            raise
-        except ValueError as e:
-            raise HTTPException(422,str(e)) from None
-        except Exception:
-            # Never expose parser exceptions, OCR output, passwords or file names.
-            raise HTTPException(422,'Could not process document. Check the file, PDF password, OCR installation and local NLP models.') from None
+            return {'data':normalized,'pages':pages,'selections':items,'warnings':warnings,'is_pdf':is_pdf}
         finally:
             if doc is not None:
                 doc.close()
+
+    def process_job(key):
+        # One OCR/NLP/export operation at a time, including queued uploads.
+        with work_lock:
+            with state_lock:
+                job=jobs.get(key)
+                if job is None or job['owner'] not in sessions:
+                    jobs.pop(key,None)
+                    return
+                data,pdf_password,custom_words=job.pop('input')
+                job['status']='processing'
+            try:
+                result=analyze(data,pdf_password,custom_words)
+                with state_lock:
+                    if jobs.get(key) is job:
+                        job.update(result,status='ready',expires=time.monotonic()+ttl)
+            except Exception:
+                # No document contents, passwords, filenames or parser errors in responses/logs.
+                with state_lock:
+                    if jobs.get(key) is job:
+                        job.update(status='failed',expires=time.monotonic()+ttl,
+                                   error='Could not process document. Check the file, PDF password and local OCR models, then upload it again.')
+
+    @app.get('/api/jobs')
+    def list_jobs(owner=Depends(authenticated)):
+        purge()
+        with state_lock:
+            return {'jobs':[summary(key,job) for key,job in jobs.items() if job['owner']==owner]}
+
+    @app.post('/api/jobs',status_code=202)
+    def submit(file: UploadFile=File(...),pdf_password: str=Form(''),custom_words: str=Form(''),owner=Depends(authenticated)):
+        data,name=read_upload(file,pdf_password,custom_words)
+        purge()
+        key=secrets.token_hex(16)
+        with state_lock:
+            if owner not in sessions:
+                raise HTTPException(401,'Please sign in')
+            if len(jobs)>=4:
+                raise HTTPException(429,'Delete a completed or failed job before uploading more (four-document limit).')
+            jobs[key]={'name':name,'owner':owner,'status':'queued','expires':None,
+                       'input':(data,pdf_password,custom_words)}
+            worker.submit(process_job,key)
+            return summary(key,jobs[key])
+
+    @app.get('/api/documents/{key}')
+    def recover(key: str,owner=Depends(authenticated)):
+        with state_lock:
+            return document_result(key,ready_job(key,owner))
+
+    @app.put('/api/documents/{key}/review')
+    def save_review(key: str,options: ExportOptions,owner=Depends(authenticated)):
+        with state_lock:
+            job=ready_job(key,owner)
+            if any(item.page>=len(job['pages']) for item in options.selections):
+                raise HTTPException(422,'Selection page does not exist')
+            job['selections']=[item.model_dump() for item in options.selections]
+            job['review']=options.model_dump(exclude={'selections'})
+        return {'ok':True}
+
+    @app.post('/api/documents')
+    def upload(file: UploadFile=File(...),pdf_password: str=Form(''),custom_words: str=Form(''),owner=Depends(authenticated)):
+        if not work_lock.acquire(blocking=False):
+            file.file.close()
+            raise HTTPException(429,'Another job is processing. Please try again shortly.')
+        key=secrets.token_hex(16)
+        try:
+            data,name=read_upload(file,pdf_password,custom_words)
+            purge()
+            with state_lock:
+                if owner not in sessions:
+                    raise HTTPException(401,'Please sign in')
+                if len(jobs)>=4:
+                    raise HTTPException(429,'Delete a document before uploading more (four-document limit).')
+                jobs[key]={'name':name,'status':'processing','owner':owner,'expires':None}
+            result=analyze(data,pdf_password,custom_words)
+            with state_lock:
+                if key not in jobs:
+                    raise HTTPException(404,'Document expired or was deleted')
+                jobs[key]={**result,'name':name,'status':'ready','owner':owner,'expires':time.monotonic()+ttl}
+                return document_result(key,jobs[key])
+        except HTTPException:
+            with state_lock:
+                jobs.pop(key,None)
+            raise
+        except ValueError as e:
+            with state_lock:
+                jobs.pop(key,None)
+            raise HTTPException(422,str(e)) from None
+        except Exception:
+            with state_lock:
+                jobs.pop(key,None)
+            # Never expose parser exceptions, OCR output, passwords or file names.
+            raise HTTPException(422,'Could not process document. Check the file, PDF password, OCR installation and local NLP models.') from None
+        finally:
             file.file.close()
             work_lock.release()
 
     @app.get('/api/documents/{key}/pages/{index}')
     def page_image(key: str,index: int,owner=Depends(authenticated)):
-        job=get_job(key,owner)
+        job=ready_job(key,owner)
         if not 0<=index<len(job['pages']):
             raise HTTPException(404,'Page not found')
         if not work_lock.acquire(blocking=False):
@@ -199,7 +305,7 @@ def create_app():
 
     @app.post('/api/documents/{key}/export')
     def export(key: str,options: ExportOptions,owner=Depends(authenticated)):
-        job=get_job(key,owner)
+        job=ready_job(key,owner)
         if not work_lock.acquire(blocking=False):
             raise HTTPException(429,'Another job is processing')
         try:
